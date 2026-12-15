@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "Task Terminal",
+  "version": "1.0.0",
+  "description": "Side panel terminal for tasks, Pomodoro timer with background audio chimes, and myNoise soundscapes.",
+  "permissions": [
+    "storage",
+    "alarms",
+    "offscreen",
+    "notifications",
+    "sidePanel"
+  ],
+  "side_panel": {
+    "default_path": "index.html"
+  },
+  "action": {
+    "default_title": "Open Task terminal",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}
