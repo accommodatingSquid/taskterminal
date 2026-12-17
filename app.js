@@ -675,6 +675,8 @@
     const hasChromeAlarms = typeof chrome !== 'undefined' && chrome.alarms;
     const hasChromeRuntime =
       typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function';
+    const hasChromeCommands =
+      typeof chrome !== 'undefined' && chrome.commands && typeof chrome.commands.getAll === 'function';
 
     let state = {
       tasks: [],
@@ -687,6 +689,28 @@
     let term = null;
     let lastLocalPomoSnapshot = null;
     let phaseCheckInFlight = false;
+    let toggleShortcut = null;
+
+    function refreshToggleShortcut() {
+      if (!hasChromeCommands) {
+        return;
+      }
+      try {
+        const applyCommands = (commands) => {
+          if (!Array.isArray(commands)) {
+            return;
+          }
+          const actionCmd = commands.find((c) => c && c.name === '_execute_action');
+          toggleShortcut = actionCmd && actionCmd.shortcut ? String(actionCmd.shortcut).trim() : null;
+        };
+        const maybePromise = chrome.commands.getAll(applyCommands);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(applyCommands).catch(() => {});
+        }
+      } catch (_) {
+        // Ignore commands API errors outside extension context.
+      }
+    }
 
     function readLocalStorageJson(key, fallback) {
       try {
@@ -930,6 +954,10 @@
       t.echo('  wrap [on|off|toggle]        Toggle line wrapping (default: off / horizontal scroll)');
       t.echo('  cls                         Clear terminal output');
       t.echo('  help, ?                     Show this help');
+      const shortcutLine = toggleShortcut
+        ? `[[b;#93c5fd;]Panel Hotkey:] [[b;#4ade80;]${escapeBrackets(toggleShortcut)}] [[;#9ca3af;](customize at brave://extensions/shortcuts)]`
+        : '[[b;#93c5fd;]Panel Hotkey:] [[;#9ca3af;]unset (bind at brave://extensions/shortcuts)]';
+      t.echo(shortcutLine);
     }
 
     function handlePomoCommand(t, rawArgs) {
@@ -1664,11 +1692,14 @@
       );
 
       applyWrapSetting();
+      term.focus();
+      refreshToggleShortcut();
       setupStorageListener();
       hydrateFromChromeStorage(true);
 
       window.addEventListener('focus', () => {
         hydrateFromChromeStorage(false);
+        refreshToggleShortcut();
         if (term) {
           term.focus();
         }
@@ -1677,6 +1708,10 @@
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           hydrateFromChromeStorage(false);
+          refreshToggleShortcut();
+          if (term) {
+            term.focus();
+          }
         }
       });
 
