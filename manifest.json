@@ -21,6 +21,15 @@
       "128": "icon128.png"
     }
   },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+T",
+        "mac": "Command+Shift+K"
+      },
+      "description": "Open or close Task Terminal side panel"
+    }
+  },
   "background": {
     "service_worker": "background.js"
   },

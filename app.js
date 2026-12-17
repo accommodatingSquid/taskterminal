@@ -569,6 +569,10 @@
     if (mode === 'all') {
       return { tasks: [], removedCount: tasks.length };
     }
+    if (mode === 'new' || mode === 'open' || mode === 'todo' || mode === 'pending') {
+      const remaining = tasks.filter((task) => task.done);
+      return { tasks: remaining, removedCount: tasks.length - remaining.length };
+    }
     const remaining = tasks.filter((task) => !task.done);
     return { tasks: remaining, removedCount: tasks.length - remaining.length };
   }
@@ -624,16 +628,16 @@
     if (pomo.awaitingConfirm) {
       const label = pomo.phase === 'break' ? 'break' : 'work';
       const dur = pomo.phase === 'break' ? pomo.brk : pomo.work;
-      return `[[b;#fb923c;][start ${label} ${dur}m? y/N${focusSuffix}]]`;
+      return `[[b;#fb923c;]&#91;start ${label} ${dur}m? y/N${focusSuffix}&#93;]`;
     }
 
     const rem = formatDuration(getRemainingMs(pomo, now));
     if (pomo.pausedLeft != null) {
-      return `[[b;#a1a1aa;][paused ${pomo.phase} ${rem}${focusSuffix}]]`;
+      return `[[b;#a1a1aa;]&#91;paused ${pomo.phase} ${rem}${focusSuffix}&#93;]`;
     }
 
     const color = pomo.phase === 'work' ? '#facc15' : '#38bdf8';
-    return `[[b;${color};][${pomo.phase} ${rem}${focusSuffix}]]`;
+    return `[[b;${color};]&#91;${pomo.phase} ${rem}${focusSuffix}&#93;]`;
   }
 
   function parseWrapArg(raw, currentWrap) {
@@ -671,6 +675,8 @@
     const hasChromeAlarms = typeof chrome !== 'undefined' && chrome.alarms;
     const hasChromeRuntime =
       typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function';
+    const hasChromeCommands =
+      typeof chrome !== 'undefined' && chrome.commands && typeof chrome.commands.getAll === 'function';
 
     let state = {
       tasks: [],
@@ -683,6 +689,28 @@
     let term = null;
     let lastLocalPomoSnapshot = null;
     let phaseCheckInFlight = false;
+    let toggleShortcut = null;
+
+    function refreshToggleShortcut() {
+      if (!hasChromeCommands) {
+        return;
+      }
+      try {
+        const applyCommands = (commands) => {
+          if (!Array.isArray(commands)) {
+            return;
+          }
+          const actionCmd = commands.find((c) => c && c.name === '_execute_action');
+          toggleShortcut = actionCmd && actionCmd.shortcut ? String(actionCmd.shortcut).trim() : null;
+        };
+        const maybePromise = chrome.commands.getAll(applyCommands);
+        if (maybePromise && typeof maybePromise.then === 'function') {
+          maybePromise.then(applyCommands).catch(() => {});
+        }
+      } catch (_) {
+        // Ignore commands API errors outside extension context.
+      }
+    }
 
     function readLocalStorageJson(key, fallback) {
       try {
@@ -837,7 +865,7 @@
     function echoPomoStatus(t) {
       const p = state.pomo;
       if (!p) {
-        t.echo('[[;#9ca3af;]No active Pomodoro timer. Start one with: pomo [work/break] [--confirm|-c] [--noise <preset>]]');
+        t.echo('[[;#9ca3af;]No active Pomodoro timer. Start one with: pomo &#91;work/break&#93; &#91;--confirm|-c&#93; &#91;--noise <preset>&#93;]');
         return;
       }
       const dur = p.phase === 'break' ? p.brk : p.work;
@@ -890,11 +918,11 @@
         const idStr = String(item.id).padStart(2, ' ');
         const safeText = escapeBrackets(item.text);
         if (item.focus) {
-          t.echo(`  [[b;#facc15;]${idStr}. [*] ${safeText}  <-- FOCUS]`);
+          t.echo(`  [[b;#facc15;]${idStr}. &#91;*&#93; ${safeText}  <-- FOCUS]`);
         } else if (item.done) {
-          t.echo(`  [[;#6b7280;]${idStr}. [x] ${safeText}]`);
+          t.echo(`  [[;#6b7280;]${idStr}. &#91;x&#93; ${safeText}]`);
         } else {
-          t.echo(`  [[;#e5e7eb;]${idStr}. [ ] ${safeText}]`);
+          t.echo(`  [[;#e5e7eb;]${idStr}. &#91; &#93; ${safeText}]`);
         }
       }
     }
@@ -910,7 +938,7 @@
       t.echo('  focus, f <id|off>           Set single active focus task (reopens if done)');
       t.echo('  now                         Show focused task & active Pomodoro');
       t.echo('  remove, rm, del <ids...>    Remove task(s)');
-      t.echo('  clear [done|all|screen]     Clear completed tasks (default), all tasks, or screen');
+      t.echo('  clear [completed|new|all]   Clear display (bare clear), or completed/new/all tasks');
       t.echo('[[b;#93c5fd;]Pomodoro:]');
       t.echo('  pomo, timer [w/b] [-c] [--noise <preset|url>]');
       t.echo('                              Start Pomodoro (default 25/5); -c/--confirm asks y/n');
@@ -926,6 +954,10 @@
       t.echo('  wrap [on|off|toggle]        Toggle line wrapping (default: off / horizontal scroll)');
       t.echo('  cls                         Clear terminal output');
       t.echo('  help, ?                     Show this help');
+      const shortcutLine = toggleShortcut
+        ? `[[b;#93c5fd;]Panel Hotkey:] [[b;#4ade80;]${escapeBrackets(toggleShortcut)}] [[;#9ca3af;](customize at brave://extensions/shortcuts)]`
+        : '[[b;#93c5fd;]Panel Hotkey:] [[;#9ca3af;]unset (bind at brave://extensions/shortcuts)]';
+      t.echo(shortcutLine);
     }
 
     function handlePomoCommand(t, rawArgs) {
@@ -1384,7 +1416,7 @@
 
         case 'clear': {
           const mode = rest.toLowerCase();
-          if (mode === 'screen' || mode === 'term' || mode === 'terminal') {
+          if (!mode || mode === 'screen' || mode === 'term' || mode === 'terminal') {
             t.clear();
             break;
           }
@@ -1394,17 +1426,27 @@
             t.echo(`[[;#f87171;]Cleared all ${removedCount} task(s).]`);
             break;
           }
-          if (!mode || mode === 'done' || mode === 'completed') {
+          if (mode === 'completed' || mode === 'done') {
             const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, 'done');
             if (removedCount === 0) {
-              t.echo('[[;#9ca3af;]No completed tasks to clear. Use "clear all" to remove all tasks or "cls" to clear the screen.]');
+              t.echo('[[;#9ca3af;]No completed tasks to clear.]');
             } else {
               saveTasks(nextTasks);
               t.echo(`[[;#4ade80;]Cleared ${removedCount} completed task(s).]`);
             }
             break;
           }
-          t.echo('[[;#f87171;]Usage: clear [done|all|screen]]');
+          if (mode === 'new' || mode === 'open' || mode === 'todo' || mode === 'pending') {
+            const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, 'new');
+            if (removedCount === 0) {
+              t.echo('[[;#9ca3af;]No new/incomplete tasks to clear.]');
+            } else {
+              saveTasks(nextTasks);
+              t.echo(`[[;#f87171;]Cleared ${removedCount} new task(s).]`);
+            }
+            break;
+          }
+          t.echo('[[;#f87171;]Usage: clear &#91;completed|new|all|screen&#93;]');
           break;
         }
 
@@ -1632,6 +1674,7 @@
           name: 'task_terminal',
           prompt: buildPrompt(),
           wrap: state.wrap,
+          clear: false,
           checkArity: false,
           processArguments: false,
           invokeMethods: false,
@@ -1649,11 +1692,14 @@
       );
 
       applyWrapSetting();
+      term.focus();
+      refreshToggleShortcut();
       setupStorageListener();
       hydrateFromChromeStorage(true);
 
       window.addEventListener('focus', () => {
         hydrateFromChromeStorage(false);
+        refreshToggleShortcut();
         if (term) {
           term.focus();
         }
@@ -1662,6 +1708,10 @@
       document.addEventListener('visibilitychange', () => {
         if (!document.hidden) {
           hydrateFromChromeStorage(false);
+          refreshToggleShortcut();
+          if (term) {
+            term.focus();
+          }
         }
       });
 
