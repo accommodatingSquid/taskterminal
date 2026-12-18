@@ -2,13 +2,16 @@
   'use strict';
 
   const TASKS_KEY = 'terminal-tasks-v1';
+  const ARCHIVE_KEY = 'terminal-archive-v1';
   const POMO_KEY = 'terminal-pomo-v1';
   const USERNAME_KEY = 'terminal-username-v1';
   const NOISE_KEY = 'terminal-mynoise-v1';
   const WRAP_KEY = 'terminal-wrap-v1';
+  const CLEAR_ARCHIVE_KEY = 'terminal-clear-archive-v1';
   const POMO_ALARM_NAME = 'pomo-phase-end';
   const DEFAULT_USERNAME = 'guest';
   const DEFAULT_WRAP = false;
+  const DEFAULT_CLEAR_TO_ARCHIVE = false;
   const FIXED_HOST = 'site';
 
   const DEFAULT_NOISE_PRESETS = Object.freeze({
@@ -454,10 +457,44 @@
     return { handled: false, decision: null, nextPomo: pomo };
   }
 
-  function normalizeTasks(raw) {
+  function normalizeIsoDate(val) {
+    if (typeof val !== 'string' || !val.trim()) {
+      return null;
+    }
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  }
+
+  function getTaskElapsedMs(task, now) {
+    if (!task || typeof task !== 'object') {
+      return 0;
+    }
+    const base = Math.max(0, Number(task.elapsedMs) || 0);
+    if (task.focus && task.focusedSince != null && Number.isFinite(Number(task.focusedSince))) {
+      const ts = typeof now === 'number' ? now : Date.now();
+      return base + Math.max(0, ts - Number(task.focusedSince));
+    }
+    return base;
+  }
+
+  function pauseTaskTimer(task, now) {
+    if (!task || typeof task !== 'object') {
+      return task;
+    }
+    const ts = typeof now === 'number' ? now : Date.now();
+    return {
+      ...task,
+      focus: false,
+      elapsedMs: getTaskElapsedMs(task, ts),
+      focusedSince: null,
+    };
+  }
+
+  function normalizeTasks(raw, now) {
     if (!Array.isArray(raw)) {
       return [];
     }
+    const ts = typeof now === 'number' ? now : Date.now();
     let seenFocus = false;
     return raw
       .filter((item) => item && typeof item.text === 'string' && item.text.trim())
@@ -471,10 +508,41 @@
             seenFocus = true;
           }
         }
+        const elapsedMs = Math.max(0, Number(item.elapsedMs) || 0);
+        const focusedSince = focus
+          ? item.focusedSince != null && Number.isFinite(Number(item.focusedSince))
+            ? Number(item.focusedSince)
+            : ts
+          : null;
+        const completedAt = done ? normalizeIsoDate(item.completedAt) : null;
         return {
           text: item.text.trim(),
           done,
           focus,
+          elapsedMs,
+          focusedSince,
+          completedAt,
+        };
+      });
+  }
+
+  function normalizeArchivedTasks(raw, now) {
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+    const ts = typeof now === 'number' ? now : Date.now();
+    return raw
+      .filter((item) => item && typeof item.text === 'string' && item.text.trim())
+      .map((item) => {
+        const done = Boolean(item.done);
+        return {
+          text: item.text.trim(),
+          done,
+          focus: false,
+          elapsedMs: Math.max(0, Number(item.elapsedMs) || 0),
+          focusedSince: null,
+          completedAt: done ? normalizeIsoDate(item.completedAt) : null,
+          archivedAt: normalizeIsoDate(item.archivedAt) || new Date(ts).toISOString(),
         };
       });
   }
@@ -484,20 +552,33 @@
       .split(';')
       .map((s) => s.trim())
       .filter(Boolean);
-    const added = items.map((text) => ({ text, done: false, focus: false }));
+    const added = items.map((text) => ({
+      text,
+      done: false,
+      focus: false,
+      elapsedMs: 0,
+      focusedSince: null,
+      completedAt: null,
+    }));
     return {
       tasks: tasks.concat(added),
       added,
     };
   }
 
-  function markTasksDone(tasks, ids) {
+  function markTasksDone(tasks, ids, now) {
+    const ts = typeof now === 'number' ? now : Date.now();
     const idSet = new Set(ids);
     const changed = [];
     const next = tasks.map((task, idx) => {
       if (idSet.has(idx + 1)) {
         changed.push(idx + 1);
-        return { ...task, done: true, focus: false };
+        const paused = pauseTaskTimer(task, ts);
+        return {
+          ...paused,
+          done: true,
+          completedAt: task.done && task.completedAt ? task.completedAt : new Date(ts).toISOString(),
+        };
       }
       return task;
     });
@@ -510,30 +591,47 @@
     const next = tasks.map((task, idx) => {
       if (idSet.has(idx + 1)) {
         changed.push(idx + 1);
-        return { ...task, done: false };
+        return { ...task, done: false, completedAt: null };
       }
       return task;
     });
     return { tasks: next, changed };
   }
 
-  function focusTask(tasks, id) {
+  function focusTask(tasks, id, now) {
     if (id < 1 || id > tasks.length) {
       return { tasks, focused: null };
     }
+    const ts = typeof now === 'number' ? now : Date.now();
     let focused = null;
     const next = tasks.map((task, idx) => {
       if (idx + 1 === id) {
-        focused = { ...task, done: false, focus: true };
+        if (task.focus && !task.done) {
+          const since =
+            task.focusedSince != null && Number.isFinite(Number(task.focusedSince))
+              ? Number(task.focusedSince)
+              : ts;
+          focused = { ...task, focus: true, focusedSince: since };
+          return focused;
+        }
+        focused = {
+          ...task,
+          done: false,
+          completedAt: null,
+          focus: true,
+          elapsedMs: Math.max(0, Number(task.elapsedMs) || 0),
+          focusedSince: ts,
+        };
         return focused;
       }
-      return task.focus ? { ...task, focus: false } : task;
+      return task.focus ? pauseTaskTimer(task, ts) : task;
     });
     return { tasks: next, focused };
   }
 
-  function unfocusTasks(tasks) {
-    return tasks.map((task) => (task.focus ? { ...task, focus: false } : task));
+  function unfocusTasks(tasks, now) {
+    const ts = typeof now === 'number' ? now : Date.now();
+    return tasks.map((task) => (task.focus ? pauseTaskTimer(task, ts) : task));
   }
 
   function editTask(tasks, id, newText) {
@@ -577,11 +675,119 @@
     return { tasks: remaining, removedCount: tasks.length - remaining.length };
   }
 
+  function archiveTasksByIds(tasks, archive, ids, now) {
+    const ts = typeof now === 'number' ? now : Date.now();
+    const archivedAt = new Date(ts).toISOString();
+    const idSet = new Set(ids);
+    const archived = [];
+    const nextTasks = [];
+    tasks.forEach((task, idx) => {
+      if (idSet.has(idx + 1)) {
+        const paused = pauseTaskTimer(task, ts);
+        const entry = {
+          text: paused.text,
+          done: Boolean(paused.done),
+          focus: false,
+          elapsedMs: paused.elapsedMs,
+          focusedSince: null,
+          completedAt: paused.done ? normalizeIsoDate(paused.completedAt) : null,
+          archivedAt,
+        };
+        archived.push({ id: idx + 1, task: entry });
+      } else {
+        nextTasks.push(task);
+      }
+    });
+    return {
+      tasks: nextTasks,
+      archive: archive.concat(archived.map((item) => item.task)),
+      archived,
+    };
+  }
+
+  function archiveTasksByMode(tasks, archive, mode, now) {
+    const matchingIds = [];
+    tasks.forEach((task, idx) => {
+      if (mode === 'all') {
+        matchingIds.push(idx + 1);
+      } else if (mode === 'new' || mode === 'open' || mode === 'todo' || mode === 'pending') {
+        if (!task.done) matchingIds.push(idx + 1);
+      } else if (task.done) {
+        matchingIds.push(idx + 1);
+      }
+    });
+    return archiveTasksByIds(tasks, archive, matchingIds, now);
+  }
+
+  function restoreArchivedTasks(tasks, archive, ids) {
+    const idSet = new Set(ids);
+    const restored = [];
+    const nextArchive = [];
+    archive.forEach((entry, idx) => {
+      if (idSet.has(idx + 1)) {
+        const task = {
+          text: entry.text,
+          done: Boolean(entry.done),
+          focus: false,
+          elapsedMs: Math.max(0, Number(entry.elapsedMs) || 0),
+          focusedSince: null,
+          completedAt: entry.done ? normalizeIsoDate(entry.completedAt) : null,
+        };
+        restored.push({ id: idx + 1, task });
+      } else {
+        nextArchive.push(entry);
+      }
+    });
+    return {
+      tasks: tasks.concat(restored.map((item) => item.task)),
+      archive: nextArchive,
+      restored,
+    };
+  }
+
+  function removeArchivedTasks(archive, ids) {
+    const idSet = new Set(ids);
+    const removed = [];
+    const nextArchive = archive.filter((entry, idx) => {
+      if (idSet.has(idx + 1)) {
+        removed.push({ id: idx + 1, task: entry });
+        return false;
+      }
+      return true;
+    });
+    return { archive: nextArchive, removed };
+  }
+
   function formatDuration(ms) {
     const totalSeconds = Math.max(0, Math.ceil((Number(ms) || 0) / 1000));
     const mins = Math.floor(totalSeconds / 60);
     const secs = totalSeconds % 60;
     return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function formatElapsed(ms) {
+    const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const mins = Math.floor((totalSeconds % 3600) / 60);
+    const secs = totalSeconds % 60;
+    if (hours > 0) {
+      return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+    }
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function formatShortDate(iso) {
+    if (!iso || typeof iso !== 'string') {
+      return '';
+    }
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) {
+      return '';
+    }
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
   }
 
   function getRemainingMs(pomo, now) {
@@ -640,10 +846,10 @@
     return `[[b;${color};]&#91;${pomo.phase} ${rem}${focusSuffix}&#93;]`;
   }
 
-  function parseWrapArg(raw, currentWrap) {
+  function parseToggleArg(raw, currentValue, label) {
     const token = String(raw == null ? '' : raw).trim().toLowerCase();
     if (!token || token === 'status') {
-      return { action: 'status', value: Boolean(currentWrap), error: null };
+      return { action: 'status', value: Boolean(currentValue), error: null };
     }
     if (token === 'on' || token === 'true' || token === '1' || token === 'enable') {
       return { action: 'set', value: true, error: null };
@@ -652,13 +858,17 @@
       return { action: 'set', value: false, error: null };
     }
     if (token === 'toggle') {
-      return { action: 'set', value: !currentWrap, error: null };
+      return { action: 'set', value: !currentValue, error: null };
     }
     return {
       action: null,
-      value: Boolean(currentWrap),
-      error: `Invalid wrap option "${raw}". Use: wrap [on|off|toggle]`,
+      value: Boolean(currentValue),
+      error: `Invalid ${label} option "${raw}". Use: ${label} [on|off|toggle]`,
     };
+  }
+
+  function parseWrapArg(raw, currentWrap) {
+    return parseToggleArg(raw, currentWrap, 'wrap');
   }
 
   // ---------------------------------------------------------------------------
@@ -680,10 +890,12 @@
 
     let state = {
       tasks: [],
+      archive: [],
       pomo: null,
       username: DEFAULT_USERNAME,
       noisePresets: { ...DEFAULT_NOISE_PRESETS },
       wrap: DEFAULT_WRAP,
+      clearToArchive: DEFAULT_CLEAR_TO_ARCHIVE,
     };
 
     let term = null;
@@ -740,12 +952,16 @@
 
     function loadInitialFromLocalStorage() {
       state.tasks = normalizeTasks(readLocalStorageJson(TASKS_KEY, []));
+      state.archive = normalizeArchivedTasks(readLocalStorageJson(ARCHIVE_KEY, []));
       state.pomo = readLocalStorageJson(POMO_KEY, null);
       const storedUser = window.localStorage.getItem(USERNAME_KEY);
       state.username = parseNameInput(storedUser || '') || DEFAULT_USERNAME;
       state.noisePresets = getMergedNoisePresets(readLocalStorageJson(NOISE_KEY, {}));
       const storedWrap = readLocalStorageJson(WRAP_KEY, DEFAULT_WRAP);
       state.wrap = typeof storedWrap === 'boolean' ? storedWrap : DEFAULT_WRAP;
+      const storedClearArchive = readLocalStorageJson(CLEAR_ARCHIVE_KEY, DEFAULT_CLEAR_TO_ARCHIVE);
+      state.clearToArchive =
+        typeof storedClearArchive === 'boolean' ? storedClearArchive : DEFAULT_CLEAR_TO_ARCHIVE;
     }
 
     function syncPomoAlarm(pomo) {
@@ -788,6 +1004,24 @@
       state.tasks = normalizeTasks(nextTasks);
       persistKey(TASKS_KEY, state.tasks);
       refreshPrompt();
+    }
+
+    function saveArchive(nextArchive) {
+      state.archive = normalizeArchivedTasks(nextArchive);
+      persistKey(ARCHIVE_KEY, state.archive);
+    }
+
+    function saveTasksAndArchive(nextTasks, nextArchive) {
+      state.tasks = normalizeTasks(nextTasks);
+      state.archive = normalizeArchivedTasks(nextArchive);
+      persistKey(TASKS_KEY, state.tasks);
+      persistKey(ARCHIVE_KEY, state.archive);
+      refreshPrompt();
+    }
+
+    function saveClearToArchive(nextVal) {
+      state.clearToArchive = Boolean(nextVal);
+      persistKey(CLEAR_ARCHIVE_KEY, state.clearToArchive);
     }
 
     function savePomo(nextPomo) {
@@ -912,19 +1146,165 @@
         return;
       }
 
+      const now = Date.now();
       const doneCount = state.tasks.filter((x) => x.done).length;
       t.echo(`[[b;#e5e7eb;]Tasks (${doneCount}/${state.tasks.length} done):]`);
       for (const item of items) {
         const idStr = String(item.id).padStart(2, ' ');
         const safeText = escapeBrackets(item.text);
+        const timeStr = formatElapsed(getTaskElapsedMs(item, now));
+        const doneDate = item.done ? formatShortDate(item.completedAt) : '';
+        const dateSuffix = doneDate ? ` (done ${doneDate})` : '';
         if (item.focus) {
-          t.echo(`  [[b;#facc15;]${idStr}. &#91;*&#93; ${safeText}  <-- FOCUS]`);
+          t.echo(`  [[b;#facc15;]${idStr}. &#91;*&#93; &#91;${timeStr}&#93; ${safeText}  <-- FOCUS]`);
         } else if (item.done) {
-          t.echo(`  [[;#6b7280;]${idStr}. &#91;x&#93; ${safeText}]`);
+          t.echo(`  [[;#6b7280;]${idStr}. &#91;x&#93; &#91;${timeStr}&#93; ${safeText}${dateSuffix}]`);
         } else {
-          t.echo(`  [[;#e5e7eb;]${idStr}. &#91; &#93; ${safeText}]`);
+          t.echo(`  [[;#e5e7eb;]${idStr}. &#91; &#93; &#91;${timeStr}&#93; ${safeText}]`);
         }
       }
+    }
+
+    function echoArchiveList(t) {
+      if (state.archive.length === 0) {
+        t.echo('[[;#9ca3af;]Archive is empty.]');
+        return;
+      }
+      t.echo(`[[b;#e5e7eb;]Archived Tasks (${state.archive.length}):]`);
+      state.archive.forEach((item, idx) => {
+        const idStr = String(idx + 1).padStart(2, ' ');
+        const safeText = escapeBrackets(item.text);
+        const timeStr = formatElapsed(item.elapsedMs);
+        const mark = item.done ? 'x' : ' ';
+        const doneDate = item.done ? formatShortDate(item.completedAt) : '';
+        const archivedDate = formatShortDate(item.archivedAt);
+        const metaParts = [
+          doneDate ? `done ${doneDate}` : null,
+          archivedDate ? `archived ${archivedDate}` : null,
+        ].filter(Boolean);
+        const metaSuffix = metaParts.length > 0 ? ` (${metaParts.join(' | ')})` : '';
+        t.echo(`  [[;#9ca3af;]${idStr}. &#91;${mark}&#93; &#91;${timeStr}&#93; ${safeText}${metaSuffix}]`);
+      });
+    }
+
+    function handleArchiveCommand(t, rawArgs) {
+      const trimmed = String(rawArgs || '').trim();
+      const tokens = tokenizeArgs(trimmed);
+      const sub = (tokens[0] || '').toLowerCase();
+
+      if (!sub || sub === 'list' || sub === 'ls' || sub === 'l') {
+        echoArchiveList(t);
+        return;
+      }
+
+      if (sub === 'on-clear' || sub === 'autoclear') {
+        const arg = tokens.slice(1).join(' ');
+        const parsed = parseToggleArg(arg, state.clearToArchive, 'archive on-clear');
+        if (parsed.error) {
+          t.echo(`[[;#f87171;]${escapeBrackets(parsed.error)}]`);
+          return;
+        }
+        if (parsed.action === 'status') {
+          t.echo(
+            `Archive on clear: [[b;#4ade80;]${state.clearToArchive ? 'on (clear sends tasks to archive)' : 'off (clear deletes permanently)'}] (usage: archive on-clear &#91;on|off|toggle&#93;)`
+          );
+          return;
+        }
+        saveClearToArchive(parsed.value);
+        t.echo(
+          `[[;#4ade80;]Archive on clear ${state.clearToArchive ? 'enabled (clear sends tasks to archive)' : 'disabled (clear deletes permanently)'}.]`
+        );
+        return;
+      }
+
+      if (sub === 'completed' || sub === 'done' || sub === 'new' || sub === 'open' || sub === 'todo' || sub === 'pending' || sub === 'all') {
+        const label = sub === 'all' ? 'all' : sub === 'completed' || sub === 'done' ? 'completed' : 'new';
+        const { tasks: nextTasks, archive: nextArchive, archived } = archiveTasksByMode(
+          state.tasks,
+          state.archive,
+          label,
+          Date.now()
+        );
+        if (archived.length === 0) {
+          t.echo(`[[;#9ca3af;]No ${label === 'all' ? '' : `${label} `}tasks to archive.]`);
+          return;
+        }
+        saveTasksAndArchive(nextTasks, nextArchive);
+        t.echo(`[[;#4ade80;]Archived ${archived.length} ${label === 'all' ? '' : `${label} `}task(s).]`);
+        return;
+      }
+
+      if (sub === 'restore') {
+        const idText = tokens.slice(1).join(' ');
+        if (!idText) {
+          t.echo('[[;#f87171;]Usage: archive restore <id...>]');
+          return;
+        }
+        const { ids, invalid } = parseIds(idText, state.archive.length);
+        if (invalid.length > 0) {
+          t.echo(`[[;#fb923c;]Ignored invalid archive ID(s): ${escapeBrackets(invalid.join(', '))}]`);
+        }
+        if (ids.length === 0) {
+          t.echo('[[;#f87171;]No valid archive IDs specified.]');
+          return;
+        }
+        const { tasks: nextTasks, archive: nextArchive, restored } = restoreArchivedTasks(
+          state.tasks,
+          state.archive,
+          ids
+        );
+        saveTasksAndArchive(nextTasks, nextArchive);
+        t.echo(`[[;#38bdf8;]Restored ${restored.length} task(s) from archive.]`);
+        return;
+      }
+
+      if (sub === 'remove' || sub === 'rm' || sub === 'del' || sub === 'delete') {
+        const idText = tokens.slice(1).join(' ');
+        if (!idText) {
+          t.echo('[[;#f87171;]Usage: archive rm <id...>]');
+          return;
+        }
+        const { ids, invalid } = parseIds(idText, state.archive.length);
+        if (invalid.length > 0) {
+          t.echo(`[[;#fb923c;]Ignored invalid archive ID(s): ${escapeBrackets(invalid.join(', '))}]`);
+        }
+        if (ids.length === 0) {
+          t.echo('[[;#f87171;]No valid archive IDs specified.]');
+          return;
+        }
+        const { archive: nextArchive, removed } = removeArchivedTasks(state.archive, ids);
+        saveArchive(nextArchive);
+        t.echo(`[[;#f87171;]Permanently removed ${removed.length} archived task(s).]`);
+        return;
+      }
+
+      if (sub === 'clear') {
+        const count = state.archive.length;
+        if (count === 0) {
+          t.echo('[[;#9ca3af;]Archive is already empty.]');
+          return;
+        }
+        saveArchive([]);
+        t.echo(`[[;#f87171;]Cleared ${count} archived task(s).]`);
+        return;
+      }
+
+      const { ids, invalid } = parseIds(trimmed, state.tasks.length);
+      if (invalid.length > 0) {
+        t.echo(`[[;#fb923c;]Ignored invalid ID(s): ${escapeBrackets(invalid.join(', '))}]`);
+      }
+      if (ids.length === 0) {
+        t.echo('[[;#f87171;]Usage: archive &#91;list|<ids...>|completed|new|all|restore <ids>|rm <ids>|clear|on-clear&#93;]');
+        return;
+      }
+      const { tasks: nextTasks, archive: nextArchive, archived } = archiveTasksByIds(
+        state.tasks,
+        state.archive,
+        ids,
+        Date.now()
+      );
+      saveTasksAndArchive(nextTasks, nextArchive);
+      t.echo(`[[;#4ade80;]Archived ${archived.length} task(s):] #${archived.map((a) => a.id).join(', #')}`);
     }
 
     function echoHelp(t) {
@@ -932,13 +1312,19 @@
       t.echo('[[b;#93c5fd;]Tasks:]');
       t.echo('  add, a, new <text>          Add task(s); separate multiple with ";"');
       t.echo('  list, ls, l [all|todo|done] List tasks');
-      t.echo('  done, d <ids...>            Mark task(s) done (e.g. done 1 3-5) — clears focus');
+      t.echo('  done, d [ids...]            Mark focused task done (no args) or specified ID(s)');
       t.echo('  undo, u <ids...>            Reopen completed task(s)');
       t.echo('  edit, e <id> <new text>     Edit task text');
-      t.echo('  focus, f <id|off>           Set single active focus task (reopens if done)');
-      t.echo('  now                         Show focused task & active Pomodoro');
+      t.echo('  focus, f <id|off>           Focus task (starts/resumes timer; reopens if done)');
+      t.echo('  now                         Show focused task, elapsed time & active Pomodoro');
       t.echo('  remove, rm, del <ids...>    Remove task(s)');
-      t.echo('  clear [completed|new|all]   Clear display (bare clear), or completed/new/all tasks');
+      t.echo('  clear [completed|new|all]   Clear display (bare clear), or clear completed/new/all tasks');
+      t.echo('[[b;#93c5fd;]Archive:]');
+      t.echo('  archive [list]              List archived tasks');
+      t.echo('  archive <ids...|completed|new|all>  Move task(s) to archive');
+      t.echo('  archive restore <ids...>    Restore archived task(s) (alias: unarchive)');
+      t.echo('  archive rm <ids...> | clear Permanently delete archived task(s)');
+      t.echo('  archive on-clear [on|off|toggle]    Send cleared tasks to archive instead of deleting');
       t.echo('[[b;#93c5fd;]Pomodoro:]');
       t.echo('  pomo, timer [w/b] [-c] [--noise <preset|url>]');
       t.echo('                              Start Pomodoro (default 25/5); -c/--confirm asks y/n');
@@ -1283,11 +1669,20 @@
         case 'd':
         case 'check':
         case 'complete': {
+          let ids = [];
+          let invalid = [];
           if (!rest) {
-            t.echo('[[;#f87171;]Usage: done <id...>]');
-            break;
+            const focused = getFocusedTask(state.tasks);
+            if (!focused) {
+              t.echo('[[;#f87171;]Error: No task is currently focused. Use "done <id...>" or focus a task first.]');
+              break;
+            }
+            ids = [focused.id];
+          } else {
+            const parsed = parseIds(rest, state.tasks.length);
+            ids = parsed.ids;
+            invalid = parsed.invalid;
           }
-          const { ids, invalid } = parseIds(rest, state.tasks.length);
           if (invalid.length > 0) {
             t.echo(`[[;#fb923c;]Ignored invalid ID(s): ${escapeBrackets(invalid.join(', '))}]`);
           }
@@ -1295,9 +1690,16 @@
             t.echo('[[;#f87171;]No valid task IDs specified.]');
             break;
           }
-          const { tasks: nextTasks, changed } = markTasksDone(state.tasks, ids);
+          const now = Date.now();
+          const { tasks: nextTasks, changed } = markTasksDone(state.tasks, ids, now);
           saveTasks(nextTasks);
-          t.echo(`[[;#4ade80;]Marked done:] #${changed.join(', #')}`);
+          if (changed.length === 1) {
+            const finished = nextTasks[changed[0] - 1];
+            const timeStr = formatElapsed(finished ? finished.elapsedMs : 0);
+            t.echo(`[[;#4ade80;]Marked done:] #${changed[0]} &#91;${timeStr}&#93;`);
+          } else {
+            t.echo(`[[;#4ade80;]Marked done:] #${changed.join(', #')}`);
+          }
           break;
         }
 
@@ -1345,18 +1747,20 @@
 
         case 'focus':
         case 'f': {
+          const now = Date.now();
           if (!rest) {
             const idx = state.tasks.findIndex((x) => x.focus);
             if (idx === -1) {
               t.echo('[[;#9ca3af;]No task focused. Use "focus <id>" to focus one.]');
             } else {
-              t.echo(`[[b;#facc15;]Focused #${idx + 1}:] ${escapeBrackets(state.tasks[idx].text)}`);
+              const timeStr = formatElapsed(getTaskElapsedMs(state.tasks[idx], now));
+              t.echo(`[[b;#facc15;]Focused #${idx + 1} &#91;${timeStr}&#93;:] ${escapeBrackets(state.tasks[idx].text)}`);
             }
             break;
           }
           const lowerRest = rest.toLowerCase();
           if (lowerRest === 'off' || lowerRest === 'none' || lowerRest === 'clear') {
-            saveTasks(unfocusTasks(state.tasks));
+            saveTasks(unfocusTasks(state.tasks, now));
             t.echo('[[;#9ca3af;]Focus cleared.]');
             break;
           }
@@ -1367,24 +1771,27 @@
           }
           const targetId = ids[0];
           const wasDone = state.tasks[targetId - 1] && state.tasks[targetId - 1].done;
-          const { tasks: nextTasks, focused } = focusTask(state.tasks, targetId);
+          const { tasks: nextTasks, focused } = focusTask(state.tasks, targetId, now);
           if (!focused) {
             t.echo(`[[;#f87171;]Task #${targetId} not found.]`);
             break;
           }
           saveTasks(nextTasks);
+          const timeStr = formatElapsed(getTaskElapsedMs(focused, now));
           t.echo(
-            `[[b;#facc15;]Focused #${targetId}:] ${escapeBrackets(focused.text)}${wasDone ? ' [[;#38bdf8;](reopened)]' : ''}`
+            `[[b;#facc15;]Focused #${targetId} &#91;${timeStr}&#93;:] ${escapeBrackets(focused.text)}${wasDone ? ' [[;#38bdf8;](reopened)]' : ''}`
           );
           break;
         }
 
         case 'now': {
+          const now = Date.now();
           const idx = state.tasks.findIndex((x) => x.focus);
           if (idx === -1) {
             t.echo('[[;#9ca3af;]Focus: none (use "focus <id>" to pick your current task)]');
           } else {
-            t.echo(`[[b;#facc15;]Now (#${idx + 1}):] ${escapeBrackets(state.tasks[idx].text)}`);
+            const timeStr = formatElapsed(getTaskElapsedMs(state.tasks[idx], now));
+            t.echo(`[[b;#facc15;]Now (#${idx + 1}) &#91;${timeStr}&#93;:] ${escapeBrackets(state.tasks[idx].text)}`);
           }
           if (state.pomo) {
             echoPomoStatus(t);
@@ -1420,35 +1827,63 @@
             t.clear();
             break;
           }
-          if (mode === 'all' || mode === 'tasks') {
-            const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, 'all');
-            saveTasks(nextTasks);
-            t.echo(`[[;#f87171;]Cleared all ${removedCount} task(s).]`);
+          const clearMode =
+            mode === 'all' || mode === 'tasks'
+              ? 'all'
+              : mode === 'completed' || mode === 'done'
+                ? 'done'
+                : mode === 'new' || mode === 'open' || mode === 'todo' || mode === 'pending'
+                  ? 'new'
+                  : null;
+          if (!clearMode) {
+            t.echo('[[;#f87171;]Usage: clear &#91;completed|new|all|screen&#93;]');
             break;
           }
-          if (mode === 'completed' || mode === 'done') {
-            const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, 'done');
-            if (removedCount === 0) {
-              t.echo('[[;#9ca3af;]No completed tasks to clear.]');
+
+          const label = clearMode === 'all' ? '' : clearMode === 'done' ? 'completed ' : 'new ';
+          if (state.clearToArchive) {
+            const { tasks: nextTasks, archive: nextArchive, archived } = archiveTasksByMode(
+              state.tasks,
+              state.archive,
+              clearMode,
+              Date.now()
+            );
+            if (archived.length === 0) {
+              t.echo(`[[;#9ca3af;]No ${label}tasks to archive.]`);
             } else {
-              saveTasks(nextTasks);
-              t.echo(`[[;#4ade80;]Cleared ${removedCount} completed task(s).]`);
+              saveTasksAndArchive(nextTasks, nextArchive);
+              t.echo(`[[;#4ade80;]Archived ${archived.length} ${label}task(s)] [[;#9ca3af;](archive on-clear is on).]`);
             }
             break;
           }
-          if (mode === 'new' || mode === 'open' || mode === 'todo' || mode === 'pending') {
-            const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, 'new');
-            if (removedCount === 0) {
-              t.echo('[[;#9ca3af;]No new/incomplete tasks to clear.]');
+
+          const { tasks: nextTasks, removedCount } = clearTasks(state.tasks, clearMode);
+          if (removedCount === 0 && clearMode !== 'all') {
+            t.echo(
+              clearMode === 'done'
+                ? '[[;#9ca3af;]No completed tasks to clear.]'
+                : '[[;#9ca3af;]No new/incomplete tasks to clear.]'
+            );
+          } else {
+            saveTasks(nextTasks);
+            if (clearMode === 'all') {
+              t.echo(`[[;#f87171;]Cleared all ${removedCount} task(s).]`);
+            } else if (clearMode === 'done') {
+              t.echo(`[[;#4ade80;]Cleared ${removedCount} completed task(s).]`);
             } else {
-              saveTasks(nextTasks);
               t.echo(`[[;#f87171;]Cleared ${removedCount} new task(s).]`);
             }
-            break;
           }
-          t.echo('[[;#f87171;]Usage: clear &#91;completed|new|all|screen&#93;]');
           break;
         }
+
+        case 'archive':
+          handleArchiveCommand(t, rest);
+          break;
+
+        case 'unarchive':
+          handleArchiveCommand(t, rest ? `restore ${rest}` : 'restore');
+          break;
 
         case 'pomo':
         case 'timer':
@@ -1513,7 +1948,15 @@
         return;
       }
       try {
-        const data = await chrome.storage.local.get([TASKS_KEY, POMO_KEY, USERNAME_KEY, NOISE_KEY, WRAP_KEY]);
+        const data = await chrome.storage.local.get([
+          TASKS_KEY,
+          ARCHIVE_KEY,
+          POMO_KEY,
+          USERNAME_KEY,
+          NOISE_KEY,
+          WRAP_KEY,
+          CLEAR_ARCHIVE_KEY,
+        ]);
         const prevPomo = state.pomo;
 
         if (Object.prototype.hasOwnProperty.call(data, TASKS_KEY)) {
@@ -1521,6 +1964,13 @@
           writeLocalStorage(TASKS_KEY, state.tasks);
         } else if (state.tasks.length > 0) {
           chrome.storage.local.set({ [TASKS_KEY]: state.tasks });
+        }
+
+        if (Object.prototype.hasOwnProperty.call(data, ARCHIVE_KEY)) {
+          state.archive = normalizeArchivedTasks(data[ARCHIVE_KEY]);
+          writeLocalStorage(ARCHIVE_KEY, state.archive);
+        } else if (state.archive.length > 0) {
+          chrome.storage.local.set({ [ARCHIVE_KEY]: state.archive });
         }
 
         if (Object.prototype.hasOwnProperty.call(data, USERNAME_KEY)) {
@@ -1544,6 +1994,16 @@
           applyWrapSetting();
         } else {
           chrome.storage.local.set({ [WRAP_KEY]: state.wrap });
+        }
+
+        if (
+          Object.prototype.hasOwnProperty.call(data, CLEAR_ARCHIVE_KEY) &&
+          typeof data[CLEAR_ARCHIVE_KEY] === 'boolean'
+        ) {
+          state.clearToArchive = data[CLEAR_ARCHIVE_KEY];
+          writeLocalStorage(CLEAR_ARCHIVE_KEY, state.clearToArchive);
+        } else {
+          chrome.storage.local.set({ [CLEAR_ARCHIVE_KEY]: state.clearToArchive });
         }
 
         if (Object.prototype.hasOwnProperty.call(data, POMO_KEY)) {
@@ -1581,6 +2041,10 @@
           writeLocalStorage(TASKS_KEY, state.tasks);
           refreshPrompt();
         }
+        if (changes[ARCHIVE_KEY]) {
+          state.archive = normalizeArchivedTasks(changes[ARCHIVE_KEY].newValue);
+          writeLocalStorage(ARCHIVE_KEY, state.archive);
+        }
         if (changes[USERNAME_KEY]) {
           state.username = parseNameInput(changes[USERNAME_KEY].newValue || '') || DEFAULT_USERNAME;
           writeLocalStorage(USERNAME_KEY, state.username);
@@ -1594,6 +2058,10 @@
           state.wrap = changes[WRAP_KEY].newValue;
           writeLocalStorage(WRAP_KEY, state.wrap);
           applyWrapSetting();
+        }
+        if (changes[CLEAR_ARCHIVE_KEY] && typeof changes[CLEAR_ARCHIVE_KEY].newValue === 'boolean') {
+          state.clearToArchive = changes[CLEAR_ARCHIVE_KEY].newValue;
+          writeLocalStorage(CLEAR_ARCHIVE_KEY, state.clearToArchive);
         }
         if (changes[POMO_KEY]) {
           const incoming = changes[POMO_KEY].newValue || null;
@@ -1729,13 +2197,16 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       TASKS_KEY,
+      ARCHIVE_KEY,
       POMO_KEY,
       USERNAME_KEY,
       NOISE_KEY,
       WRAP_KEY,
+      CLEAR_ARCHIVE_KEY,
       POMO_ALARM_NAME,
       DEFAULT_USERNAME,
       DEFAULT_WRAP,
+      DEFAULT_CLEAR_TO_ARCHIVE,
       FIXED_HOST,
       DEFAULT_NOISE_PRESETS,
       parseNameInput,
@@ -1746,7 +2217,10 @@
       getMergedNoisePresets,
       resolveNoiseUrl,
       handleAwaitingConfirmInput,
+      getTaskElapsedMs,
+      pauseTaskTimer,
       normalizeTasks,
+      normalizeArchivedTasks,
       addTasksFromRaw,
       markTasksDone,
       markTasksUndone,
@@ -1755,11 +2229,18 @@
       editTask,
       removeTasks,
       clearTasks,
+      archiveTasksByIds,
+      archiveTasksByMode,
+      restoreArchivedTasks,
+      removeArchivedTasks,
       formatDuration,
+      formatElapsed,
+      formatShortDate,
       getRemainingMs,
       escapeBrackets,
       getFocusedTask,
       formatTimerPromptTag,
+      parseToggleArg,
       parseWrapArg,
     };
   }
